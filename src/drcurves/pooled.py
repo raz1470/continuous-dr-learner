@@ -32,6 +32,7 @@ from scipy.interpolate import BSpline
 from scipy.linalg import cho_factor, cho_solve
 from scipy.sparse.linalg import splu
 
+DISCRETE_LEVELS = 30   # a dose with at most this many values is evaluated at its values only
 SEP = "\x1f"   # path separator for group keys (cannot clash with group names)
 
 
@@ -41,6 +42,18 @@ def _bspline_basis(x, lo, hi, n_basis, degree=3):
     t = np.r_[[lo] * degree, inner, [hi] * degree]
     x = np.clip(x, lo, hi - 1e-12 * (hi - lo))
     return BSpline.design_matrix(x, t, degree).toarray()
+
+
+def _rearrange(v, direction, axis=-1):
+    """Sort values along the dose axis into a monotone curve (Chernozhukov, Fernandez-Val and Galichon
+    2010), leaving NaN where they are (masked doses outside a group's support)."""
+    v = np.array(v, float, copy=True)
+    flat = v.reshape(-1, v.shape[-1]) if v.ndim > 1 else v[None, :]
+    for row in flat:
+        ok = np.isfinite(row)
+        srt = np.sort(row[ok])
+        row[ok] = srt if direction == "increasing" else srt[::-1]
+    return flat.reshape(v.shape) if v.ndim > 1 else flat[0]
 
 
 class _Factor:
@@ -97,10 +110,33 @@ class HierarchicalDoseResponse:
     n_probes : int, default 40
         Probes for the Hutchinson estimate of the effective degrees of freedom
         in large models.
+    outside_support : {"warn", "mask", "ignore"}, default "warn"
+        What a group's curve does at doses that group never saw (outside
+        ``support(path)``). There, a partially pooled curve is its parent's
+        shape plus an offset: an extrapolation for that group. "warn" warns,
+        "mask" returns NaN there (and :meth:`optimal_dose` searches only
+        inside), "ignore" does neither. Can be changed after fitting.
+    support_quantiles : tuple, default (0.01, 0.99)
+        Quantiles of a group's own doses that bound its support.
+    bounds : tuple, optional
+        ``(lo, hi)`` the curve cannot leave, e.g. ``(0, 1)`` for a
+        probability. Uncentred curves, draws and band limits are clipped to
+        it; clipping never moves the estimate further from a curve inside the
+        bounds, and the band keeps its coverage. Set by
+        :func:`fit_dose_response` for a binary outcome.
+    monotone : {None, "increasing", "decreasing"}, default None
+        Make every curve, draw and band monotone by rearrangement: the
+        curve's values are sorted along the dose, and the band's lower and
+        upper limits are sorted separately (Chernozhukov, Fernandez-Val and
+        Galichon 2010). Rearranging never moves the estimate further from a
+        true monotone curve, and the sorted band keeps its coverage. Use it
+        when the direction is known from outside the data; check it with
+        :meth:`shape_test`. Can be changed after fitting, or per call.
     """
 
     def __init__(self, n_basis=10, pooling="partial", lam_grid=None, n_sweeps=2, gcv_gamma=1.4,
-                 cov_type="bayes", lam_int=1e-4, dense_max=300, n_probes=40):
+                 cov_type="bayes", lam_int=1e-4, dense_max=300, n_probes=40, outside_support="warn",
+                 support_quantiles=(0.01, 0.99), monotone=None, bounds=None):
         self.n_basis = n_basis
         self.pooling = pooling
         self.lam_grid = np.logspace(-2, 6, 9) if lam_grid is None else np.asarray(lam_grid, float)
@@ -110,6 +146,12 @@ class HierarchicalDoseResponse:
         self.lam_int = lam_int
         self.dense_max = dense_max
         self.n_probes = n_probes
+        if outside_support not in ("warn", "mask", "ignore"):
+            raise ValueError('outside_support must be "warn", "mask" or "ignore".')
+        self.outside_support = outside_support
+        self.support_quantiles = tuple(support_quantiles)
+        self.monotone = monotone
+        self.bounds = None if bounds is None else (float(bounds[0]), float(bounds[1]))
 
     # ---------------------------------------------------------------- design
     def _basis(self, a):
@@ -230,11 +272,24 @@ class HierarchicalDoseResponse:
                 {k: i for i, k in enumerate(pd.unique(self._path_codes(groups, l)))}
                 for l in range(groups.shape[1])
             ]
+        self.group_names_ = [] if groups is None else [str(c) for c in groups.columns]
+        levels = np.unique(a)
+        self.levels_ = levels if len(levels) <= DISCRETE_LEVELS else None   # a dose with a few values
+        qlo, qhi = self.support_quantiles
+        self.support_all_ = (float(np.quantile(a, qlo)), float(np.quantile(a, qhi)))
+        self.support_ = {}
+        if groups is not None:
+            for lvl in range(groups.shape[1]):
+                codes = pd.Series(self._path_codes(groups, lvl))
+                for key, rows in codes.groupby(codes).groups.items():
+                    v = a[np.asarray(rows)]
+                    self.support_[key] = (float(np.quantile(v, qlo)), float(np.quantile(v, qhi)), len(v))
         X = self._design(a, groups)
         self.level_counts_ = [np.bincount([keys[c] for c in self._path_codes(groups, l)], minlength=len(keys))
                               for l, keys in enumerate(self.level_keys_)]
         self.n_ = len(y)
         self.p_ = X.shape[1]
+        self._Xd = X                     # design, kept for the estimator's row weights (sensitivity)
         self.XtX_ = (X.T @ X).tocsc()
         self.Xty_ = X.T @ y
         self.yty_ = float(y @ y)
@@ -310,6 +365,213 @@ class HierarchicalDoseResponse:
         return self._cov_cache[key]
 
     # ---------------------------------------------------------- prediction rows
+    def _finish(self, v, direction, centre):
+        """Rearrange into a monotone curve, then clip to the bounds (uncentred values only)."""
+        if direction is not None:
+            v = _rearrange(v, direction)
+        if self.bounds is not None and not centre:
+            v = np.clip(v, *self.bounds)
+        return v
+
+    def _shape(self, monotone, a_grid):
+        """The direction to impose: the call's ``monotone``, else the model's (False turns it off)."""
+        d = self.monotone if monotone is None else (monotone or None)
+        if d not in (None, "increasing", "decreasing"):
+            raise ValueError('monotone must be None, False, "increasing" or "decreasing".')
+        if d is not None and np.any(np.diff(np.asarray(a_grid, float)) <= 0):
+            raise ValueError("a monotone curve needs a_grid in increasing order.")
+        return d
+
+    # ----------------------------------------------------------- diagnostics
+    def _need_uncertainty(self, what):
+        if getattr(self, "estimator_", "dr") == "plugin":
+            raise ValueError(f"{what} needs the curve's uncertainty, which estimator='plugin' (the "
+                             "S-learner) does not provide; use bootstrap_curves(..., estimator='plugin').")
+
+    def _need_fit_data(self):
+        if not hasattr(self, "_diag_data"):
+            raise AttributeError("diagnostics need the nuisances and inputs; fit with "
+                                 "drcurves.fit_dose_response rather than HierarchicalDoseResponse.fit.")
+
+    def diagnostics(self):
+        """Overlap and fit checks as a dict; see :func:`drcurves.report` for a readable version."""
+        self._need_fit_data()
+        from . import _diagnostics
+        return _diagnostics(self)
+
+    def report(self, verbose=True):
+        """Every check, marked ok / warn / info. See :func:`drcurves.report`."""
+        self._need_fit_data()
+        from .diagnose import report
+        return report(self, verbose)
+
+    def balance(self, threshold=0.1):
+        """Each confounder's link to the dose before and after weighting. See :func:`drcurves.balance`."""
+        self._need_fit_data()
+        from .diagnose import balance
+        return balance(self, threshold)
+
+    def overlap_by_dose(self, n_bins=10):
+        """Effective sample size within bands of the dose. See :func:`drcurves.overlap_by_dose`."""
+        self._need_fit_data()
+        from .diagnose import overlap_by_dose
+        return overlap_by_dose(self, n_bins)
+
+    def nuisance_fit(self):
+        """Out-of-fold fit and calibration of the nuisance models. See :func:`drcurves.nuisance_fit`."""
+        self._need_fit_data()
+        from .diagnose import nuisance_fit
+        return nuisance_fit(self)
+
+    def confounder_map(self, threshold=0.01, n_repeats=3):
+        """Importance of each variable for the dose and the outcome. See :func:`drcurves.confounder_map`."""
+        self._need_fit_data()
+        from .diagnose import confounder_map
+        return confounder_map(self._X_diag, self._diag_data[0], self._Y, names=self._feature_names,
+                              categorical_features=self._model_cat, threshold=threshold,
+                              n_repeats=n_repeats, binary=self.outcome_ == "binary", **self._fit_opts)
+
+    def sensitivity(self, a_grid=None, r2_y=0.05, r2_a=0.05, rho=1.0, path=None, centre=True, level=0.95):
+        """Bias bounds for a hidden confounder of given strength. See :func:`drcurves.sensitivity`."""
+        self._need_fit_data()
+        from .sensitivity import sensitivity
+        return sensitivity(self, a_grid, r2_y, r2_a, rho, path, centre, level)
+
+    def robustness_value(self, a_from, a_to, path=None, rho=1.0, level=None):
+        """Strength of hidden confounder that explains a contrast away. See :func:`drcurves.robustness_value`."""
+        self._need_fit_data()
+        from .sensitivity import robustness_value
+        return robustness_value(self, a_from, a_to, path, rho, level)
+
+    def group_curves(self, level=-1, n_points=50, reference="low", band="simultaneous", ci=0.95,
+                     n_draws=4000, include_overall=False, seed=0, doses=None):
+        """Each group's curve and its change from a reference dose, as tables. See :func:`drcurves.group_curves`."""
+        from .groups import group_curves
+        return group_curves(self, level, n_points, reference, band, ci, n_draws, include_overall, seed, doses)
+
+    def benchmark(self, features, k=1.0):
+        """Partial R-squared of observed confounders. See :func:`drcurves.benchmark`."""
+        self._need_fit_data()
+        from .sensitivity import benchmark
+        return benchmark(self, features, k, **self._fit_opts)
+
+    def row_weights(self, a_grid, path=None, centre=False):
+        """How much each row's pseudo-outcome moves the curve: the curve is ``W.T @ y``.
+
+        Parameters
+        ----------
+        a_grid : array-like
+            Doses.
+        path : tuple, optional
+            Group path; see :meth:`curve`.
+        centre : bool, default False
+            Weights for the shape.
+
+        Returns
+        -------
+        ndarray
+            Shape ``(n, len(a_grid))``, at the fitted penalties.
+        """
+        M, idx = self._rows(a_grid, path, centre)
+        E = np.zeros((self.p_, len(idx)))
+        E[idx, np.arange(len(idx))] = 1.0
+        Z = self._f.solve(E)                           # columns idx of (X'X + P)^-1
+        return np.asarray(self._Xd @ (Z @ M.T))
+
+    # --------------------------------------------------------------- support
+    def support(self, path=None):
+        """Dose range a group's own data covers.
+
+        Parameters
+        ----------
+        path : tuple, optional
+            Group path. None gives the range of all doses. An unseen group
+            falls back to its deepest known parent.
+
+        Returns
+        -------
+        lo, hi : float
+            The ``support_quantiles`` of the group's doses (or of all doses).
+        """
+        lo, hi = self.support_all_
+        if path is not None:
+            path = path if isinstance(path, (tuple, list)) else (path,)
+            for lvl in range(min(len(path), len(self.level_keys_))):
+                key = SEP.join(map(str, path[: lvl + 1]))
+                if key not in self.support_:
+                    break
+                lo, hi = self.support_[key][:2]
+        # never beyond the range the splines were fitted on (0.5%-99.5% of all doses)
+        return max(lo, float(self.lo_)), min(hi, float(self.hi_))
+
+    def grid(self, path=None, n=100):
+        """Doses across a group's own support; see :meth:`support`.
+
+        Evenly spaced for a continuous dose; for a dose with at most 30
+        distinct values (price points, bonus tiers), the observed values
+        inside the support, since the curve between them was never seen.
+
+        Parameters
+        ----------
+        path : tuple, optional
+            Group path.
+        n : int, default 100
+            Number of doses (continuous dose only).
+
+        Returns
+        -------
+        ndarray
+        """
+        lo, hi = self.support(path)
+        if getattr(self, "levels_", None) is not None:
+            return self.levels_[(self.levels_ >= lo - 1e-12) & (self.levels_ <= hi + 1e-12)]
+        return np.linspace(lo, hi, n)
+
+    def supports(self, level=-1):
+        """Each group's support at one level, as a DataFrame.
+
+        Parameters
+        ----------
+        level : int, default -1
+            Hierarchy level (0 = top, -1 = the leaves).
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per group: ``path``, ``lo``, ``hi``, ``n`` and
+            ``share_of_range`` (its width over that of all doses, same quantiles).
+        """
+        if not self.level_keys_:
+            return pd.DataFrame(columns=["path", "lo", "hi", "n", "share_of_range"])
+        keys = self.level_keys_[level]
+        rows = [(tuple(k.split(SEP)), *self.support_[k]) for k in keys]
+        df = pd.DataFrame(rows, columns=["path", "lo", "hi", "n"])
+        lo, hi = self.support_all_
+        df["share_of_range"] = (df.hi - df.lo) / max(hi - lo, 1e-12)
+        return df
+
+    def _outside(self, a_grid, path):
+        """Mask of doses outside the group's support (all False for the global curve)."""
+        a_grid = np.atleast_1d(np.asarray(a_grid, float))
+        if path is None or not self.level_keys_:
+            return np.zeros(len(a_grid), bool)
+        lo, hi = self.support(path)
+        span = max(hi - lo, 1e-12)
+        return (a_grid < lo - 1e-9 * span) | (a_grid > hi + 1e-9 * span)
+
+    def _check_support(self, a_grid, path, policy, quiet=False, stacklevel=4):
+        """Outside-support mask under ``policy``; warns when the policy is "warn"."""
+        if policy == "ignore":
+            return np.zeros(len(np.atleast_1d(a_grid)), bool)
+        out = self._outside(a_grid, path)
+        if out.any() and policy == "warn" and not quiet:
+            p = tuple(path) if isinstance(path, (tuple, list)) else (path,)
+            lo, hi = self.support(p)
+            warnings.warn(f"{out.sum()} of {len(out)} doses lie outside the doses {' / '.join(map(str, p))} "
+                          f"observed [{lo:.4g}, {hi:.4g}]; its curve there is an extrapolation. Use "
+                          f'model.grid({p!r}), or outside_support="mask".', stacklevel=stacklevel)
+        return out
+
     def _rows(self, a_grid, path=None, centre=False):
         """Rows of the linear map from coefficients to the curve: (M_idx, idx)."""
         a_grid = np.atleast_1d(np.asarray(a_grid, float))
@@ -365,7 +627,7 @@ class HierarchicalDoseResponse:
         return C
 
     # --------------------------------------------------------------- predict
-    def curve(self, a_grid, path=None, centre=False, cov_type=None, predictive=True):
+    def curve(self, a_grid, path=None, centre=False, cov_type=None, predictive=True, monotone=None):
         """Curve and pointwise standard errors for a group path.
 
         Parameters
@@ -386,6 +648,10 @@ class HierarchicalDoseResponse:
             For an unseen group, also include the spread between groups at that
             level, drawn from the fitted random-effects prior, so a new store's
             band is wider than its region's.
+        monotone : {None, False, "increasing", "decreasing"}, optional
+            Rearrange into a monotone curve; None uses the model's ``monotone``,
+            False turns it off. The standard errors are those of the
+            unconstrained curve: for intervals use :meth:`band`.
 
         Returns
         -------
@@ -394,6 +660,12 @@ class HierarchicalDoseResponse:
         se : ndarray
             Pointwise standard errors.
         """
+        d = self._shape(monotone, a_grid)
+        est, se = self._curve(a_grid, path, centre, cov_type, predictive, self.outside_support)
+        return self._finish(est, d, centre), se
+
+    def _curve(self, a_grid, path, centre, cov_type, predictive, policy, quiet=False, stacklevel=5):
+        out = self._check_support(a_grid, path, policy, quiet, stacklevel)
         M, idx = self._rows(a_grid, path, centre)
         est = M @ self.coef_[idx]
         var = np.einsum("ij,jk,ik->i", M, self._cov(idx, cov_type), M)
@@ -402,10 +674,18 @@ class HierarchicalDoseResponse:
             var = var + np.diag(extra)
             if not centre:
                 warnings.warn("A new group's overall level is left almost free by the model, so its "
-                              "uncentred band is very wide; use centre=True to compare shapes.", stacklevel=2)
-        return est, np.sqrt(np.maximum(var, 0))
+                              "uncentred band is very wide; use centre=True to compare shapes.", stacklevel=stacklevel - 1)
+        se = np.sqrt(np.maximum(var, 0))
+        if getattr(self, "estimator_", "dr") == "plugin":
+            se = np.full(len(est), np.nan)           # no analytic uncertainty for the S-learner
+        if policy == "mask" and out.any():
+            est, se = est.copy(), se.copy()
+            est[out] = np.nan
+            se[out] = np.nan
+        return est, se
 
-    def draws(self, a_grid, path=None, n_draws=4000, centre=False, cov_type=None, seed=0, predictive=True):
+    def draws(self, a_grid, path=None, n_draws=4000, centre=False, cov_type=None, seed=0, predictive=True,
+              monotone=None):
         """Curves drawn from N(coef, cov).
 
         Parameters
@@ -430,6 +710,12 @@ class HierarchicalDoseResponse:
         ndarray
             Array of shape ``(n_draws, len(a_grid))``.
         """
+        d = self._shape(monotone, a_grid)
+        out = self._draws(a_grid, path, n_draws, centre, cov_type, seed, predictive, self.outside_support)
+        return self._finish(out, d, centre)
+
+    def _draws(self, a_grid, path, n_draws, centre, cov_type, seed, predictive, policy, quiet=False):
+        out = self._check_support(a_grid, path, policy, quiet, stacklevel=5)
         M, idx = self._rows(a_grid, path, centre)
         C = M @ self._cov(idx, cov_type) @ M.T
         if predictive:
@@ -437,10 +723,15 @@ class HierarchicalDoseResponse:
         w, V = np.linalg.eigh((C + C.T) / 2)
         Lc = V * np.sqrt(np.maximum(w, 0))
         z = np.random.default_rng(seed).standard_normal((n_draws, len(w)))
-        return M @ self.coef_[idx] + z @ Lc.T
+        d = M @ self.coef_[idx] + z @ Lc.T
+        if getattr(self, "estimator_", "dr") == "plugin":
+            d = np.full_like(d, np.nan)
+        if policy == "mask" and out.any():
+            d[:, out] = np.nan
+        return d
 
     def band(self, a_grid, path=None, level=0.95, simultaneous=True, centre=False,
-             cov_type=None, n_draws=10000, seed=0, critical=None):
+             cov_type=None, n_draws=10000, seed=0, critical=None, monotone=None):
         """Confidence band for a curve.
 
         Parameters
@@ -475,12 +766,21 @@ class HierarchicalDoseResponse:
         critical : float
             The critical value used.
         """
-        est, se = self.curve(a_grid, path, centre, cov_type)
+        d = self._shape(monotone, a_grid)
+        est, lo, hi, crit = self._band(a_grid, path, level, simultaneous, centre, cov_type, n_draws, seed,
+                                       critical, self.outside_support)
+        return self._finish(est, d, centre), self._finish(lo, d, centre), self._finish(hi, d, centre), crit
+
+    def _band(self, a_grid, path, level, simultaneous, centre, cov_type, n_draws, seed, critical, policy):
+        est, se = self._curve(a_grid, path, centre, cov_type, True, policy, stacklevel=6)
+        if getattr(self, "estimator_", "dr") == "plugin":
+            nan = np.full(len(est), np.nan)
+            return est, nan, nan, float("nan")
         if critical is not None:      # e.g. calibrated by coverage_check on your data
             return est, est - critical * se, est + critical * se, float(critical)
         if simultaneous:
-            d = self.draws(a_grid, path, n_draws, centre, cov_type, seed) - est
-            crit = float(np.quantile(np.max(np.abs(d) / np.maximum(se, 1e-12), axis=1), level))
+            d = self._draws(a_grid, path, n_draws, centre, cov_type, seed, True, policy, quiet=True) - est
+            crit = float(np.quantile(np.nanmax(np.abs(d) / np.maximum(se, 1e-12), axis=1), level))
         else:
             from scipy.stats import norm
             crit = float(norm.ppf(0.5 + level / 2))
@@ -512,6 +812,14 @@ class HierarchicalDoseResponse:
             Its standard error.
         """
         path_to = path if path_to is None else path_to
+        policy = self.outside_support
+        bad = [str(a) for a, p in ((a_from, path), (a_to, path_to))
+               if policy != "ignore" and self._outside([a], p)[0]]
+        if bad and policy == "mask":
+            return float("nan"), float("nan")
+        if bad and policy == "warn":
+            warnings.warn(f"contrast uses dose(s) {', '.join(bad)} outside the doses that group observed; "
+                          "an extrapolation (see model.support(path)).", stacklevel=2)
         M1, i1 = self._rows([a_from], path)
         M2, i2 = self._rows([a_to], path_to)
         idx = np.union1d(i1, i2)
@@ -521,8 +829,12 @@ class HierarchicalDoseResponse:
         return float(m @ self.coef_[idx]), float(np.sqrt(max(m @ self._cov(idx, cov_type) @ m, 0)))
 
     def plot(self, a_grid=None, paths=(None,), labels=None, band="pointwise", level=0.95, centre=False,
-             truth=None, rug=True, ax=None, cov_type=None):
+             truth=None, rug=True, ax=None, cov_type=None, monotone=None):
         """Plot one or more curves with their bands (needs matplotlib).
+
+        A group's curve is drawn solid over the doses that group observed
+        (:meth:`support`) and dotted, with a fainter band, beyond them. With
+        one path and no ``a_grid``, only that group's support is drawn.
 
         Parameters
         ----------
@@ -546,29 +858,47 @@ class HierarchicalDoseResponse:
             Axes to draw on.
         cov_type : str, optional
             Override the model's ``cov_type``.
+        monotone : {None, False, "increasing", "decreasing"}, optional
+            See :meth:`curve`.
 
         Returns
         -------
         matplotlib.axes.Axes
         """
         import matplotlib.pyplot as plt
+        paths = list(paths)
         if a_grid is None:
-            a_grid = np.linspace(self.lo_, self.hi_, 100)
+            a_grid = self.grid(paths[0] if len(paths) == 1 else None)
         a_grid = np.asarray(a_grid, float)
+        shape = self._shape(monotone, a_grid)
         if ax is None:
             _, ax = plt.subplots(figsize=(7, 4.2))
         colors = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#7c5cd6", "#d64a8a", "#5b6b7f", "#0f9fb8"]
-        paths = list(paths)
         labels = labels or [("Estimated curve" if p is None else " / ".join(map(str, p))) for p in paths]
+        policy = self.outside_support
         for i, (p, lab) in enumerate(zip(paths, labels)):
             col = colors[i % len(colors)]
+            # computed everywhere, then marked as extrapolation below
             if band is None:
-                est, _ = self.curve(a_grid, p, centre, cov_type)
+                est, _ = self._curve(a_grid, p, centre, cov_type, True, "ignore")
             else:
-                est, lo, hi, _ = self.band(a_grid, p, level, simultaneous=(band == "simultaneous"),
-                                           centre=centre, cov_type=cov_type)
-                ax.fill_between(a_grid, lo, hi, color=col, alpha=0.15, linewidth=0)
-            ax.plot(a_grid, est, color=col, linewidth=2, label=lab)
+                est, lo, hi, _ = self._band(a_grid, p, level, band == "simultaneous", centre, cov_type,
+                                            10000, 0, None, "ignore")
+                lo, hi = self._finish(lo, shape, centre), self._finish(hi, shape, centre)
+            est = self._finish(est, shape, centre)
+            out = self._outside(a_grid, p) if policy != "ignore" else np.zeros(len(a_grid), bool)
+            ins = ~out
+            if policy == "mask":
+                est = np.where(out, np.nan, est)
+            # widen the solid part by one grid point so it meets the dotted part without a gap
+            solid = ins | np.r_[ins[1:], False] | np.r_[False, ins[:-1]]
+            if band is not None:
+                if policy != "mask" and out.any():
+                    ax.fill_between(a_grid, lo, hi, color=col, alpha=0.06, linewidth=0)
+                ax.fill_between(a_grid, lo, hi, where=solid, color=col, alpha=0.15, linewidth=0)
+            if policy != "mask" and out.any():
+                ax.plot(a_grid, est, color=col, linewidth=1.4, linestyle=(0, (1, 2)))
+            ax.plot(a_grid, np.where(solid, est, np.nan), color=col, linewidth=2, label=lab)
         if truth is not None:
             t = np.asarray(truth(a_grid), float)
             ax.plot(a_grid, t - t.mean() if centre else t, color="#111827", linewidth=1.6,
@@ -588,8 +918,58 @@ class HierarchicalDoseResponse:
             ax.legend(frameon=False)
         return ax
 
+    def shape_test(self, direction, a_grid=None, path=None, level=0.95, n_draws=10000, seed=0):
+        """Is a monotone curve consistent with the data?
+
+        Checks whether any monotone curve fits inside the simultaneous band of
+        the unconstrained curve. The band contains the true curve with
+        probability ``level``, so if no monotone curve fits, monotonicity is
+        rejected at ``1 - level``. Failing to reject is not proof: with a wide
+        band, many shapes fit.
+
+        Parameters
+        ----------
+        direction : {"increasing", "decreasing"}
+            The shape to test.
+        a_grid : array-like, optional
+            Doses, in increasing order; default ``grid(path)``.
+        path : tuple, optional
+            Group path; see :meth:`curve`.
+        level : float, default 0.95
+            Band level.
+        n_draws : int, default 10000
+            Draws for the band's critical value.
+        seed : int, default 0
+            Random seed.
+
+        Returns
+        -------
+        dict
+            ``consistent`` (a monotone curve fits in the band), ``first_violation``
+            (the dose where none can, else None) and ``largest_reversal`` (the
+            estimate's largest move against ``direction``, in outcome units).
+        """
+        self._need_uncertainty("shape_test")
+        if direction not in ("increasing", "decreasing"):
+            raise ValueError('direction must be "increasing" or "decreasing".')
+        a_grid = self.grid(path) if a_grid is None else np.asarray(a_grid, float)
+        self._shape(direction, a_grid)                              # checks the grid's order
+        est, lo, hi, _ = self.band(a_grid, path, level, True, False, None, n_draws, seed, monotone=False)
+        ok = np.isfinite(est)
+        g, est, lo, hi = a_grid[ok], est[ok], lo[ok], hi[ok]
+        if direction == "decreasing":                               # test -f for increasing
+            est, lo, hi = -est, -hi, -lo
+        f, first = -np.inf, None
+        for i in range(len(g)):                                     # lowest increasing path in the band
+            f = max(f, lo[i])
+            if f > hi[i]:
+                first = float(g[i])
+                break
+        reversal = float(np.max(np.maximum.accumulate(est) - est))
+        return {"consistent": first is None, "first_violation": first, "largest_reversal": reversal}
+
     def optimal_dose(self, a_grid, path=None, level=0.95, n_draws=4000, maximize=True,
-                     cov_type=None, seed=0):
+                     cov_type=None, seed=0, within_support=None):
         """Dose that maximises (or minimises) the curve, with an interval.
 
         The interval comes from the argmax across curves drawn from the model.
@@ -610,16 +990,32 @@ class HierarchicalDoseResponse:
             Override the model's ``cov_type``.
         seed : int, default 0
             Random seed.
+        within_support : bool, optional
+            Search only the doses this group observed (:meth:`support`).
+            With a monotone model the optimum is an end of the range; weigh
+            the curve against the dose's cost instead.
+            Default True unless ``outside_support="ignore"``: an optimum a
+            store never tried is an extrapolation. True always restricts the
+            search, whatever ``outside_support`` is.
 
         Returns
         -------
         dict
             ``dose`` (the optimum of the fitted curve), ``lo`` and ``hi`` (the
-            interval), ``at_edge`` (share of draws whose optimum is at an end of
+            interval), ``support`` (the range searched), ``at_edge`` (share of draws whose optimum is at an end of
             ``a_grid``; if large, the optimum may lie outside the data) and
             ``draws`` (the optimum in each draw).
         """
+        self._need_uncertainty("optimal_dose")
         a_grid = np.asarray(a_grid, float)
+        if within_support is None:
+            within_support = self.outside_support != "ignore"
+        if within_support:
+            keep = ~self._outside(a_grid, path)
+            if keep.sum() < 2:
+                raise ValueError("fewer than 2 grid doses lie inside this group's support; "
+                                 "use model.grid(path).")
+            a_grid = a_grid[keep]
         d = self.draws(a_grid, path, n_draws, False, cov_type, seed)
         pick = np.argmax if maximize else np.argmin
         idx = pick(d, axis=1)
@@ -627,4 +1023,5 @@ class HierarchicalDoseResponse:
         lo, hi = np.quantile(a_grid[idx], [(1 - level) / 2, (1 + level) / 2])
         at_edge = float(np.mean((idx == 0) | (idx == len(a_grid) - 1)))
         return {"dose": float(a_grid[pick(est)]), "lo": float(lo), "hi": float(hi),
+                "support": (float(a_grid.min()), float(a_grid.max())),
                 "at_edge": at_edge, "draws": a_grid[idx]}

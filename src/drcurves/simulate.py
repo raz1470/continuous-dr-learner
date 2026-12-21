@@ -148,3 +148,53 @@ def sim_did(n=3000, seed=0, curve="inverted_u_centred", mechanism="trait"):
     h = 0.6 * X[:, 1] + 0.3 * X[:, 0]                                   # trend, depends on X only
     Y = {t: 1.5 * alpha + g + t * h + (t == 1) * f(A) + 0.7 * rng.normal(size=n) for t in (-1, 0, 1)}
     return X, A, Y, f
+
+
+# --------------------------------------------------------------------------- IV
+def sim_iv(n=4000, seed=0, curve="inverted_u_centred", strength=0.6, confounding=1.0, direct=0.0):
+    """Continuous dose with an unmeasured confounder and an instrument.
+
+    An unobserved U raises the dose and lowers the outcome (e.g. case complexity raising
+    wait time and lowering satisfaction), so adjusting for X alone is biased. The
+    instrument Z (e.g. an unplanned staffing shortfall) shifts the dose by ``strength``
+    per unit and, unless ``direct`` is non-zero, has no other path to the outcome.
+    The first stage is A = m(X) + strength * Z + s(X) * eta with a single
+    unobservable eta that carries U, as the control function assumes.
+
+    Returns X, Z, A, Y, f (the true curve).
+    """
+    rng = np.random.default_rng(seed)
+    f = curve if callable(curve) else CURVES[curve]
+    X = rng.normal(size=(n, 4))
+    Z = rng.normal(size=n)
+    U = rng.normal(size=n)                                             # unobserved
+    eta = 0.8 * U + 0.6 * rng.normal(size=n)                           # first-stage unobservable
+    s = 0.45 + 0.2 * _sigmoid(X[:, 3])
+    A = 0.4 * X[:, 0] + 0.3 * np.sin(2 * X[:, 1]) + strength * Z + s * eta
+    Y = (f(A) + 0.8 * X[:, 0] + 0.5 * X[:, 2] ** 2 - confounding * U + direct * Z
+         + 0.7 * rng.normal(size=n))
+    return X, Z, A, Y, f
+
+
+# ----------------------------------------------------------------------- binary
+def sim_binary(n=3000, seed=0, base=0.6):
+    """Confounded continuous dose with a 0/1 outcome (e.g. "satisfied" against wait time).
+
+    P(Y = 1 | X, A) = sigmoid(base - 1.2 * softplus(A) + X effects); X raises the dose and lowers
+    the outcome. The true curve is P(Y(a) = 1), the probability averaged over the population's X.
+
+    Returns X, A, Y, f (the true curve, vectorised over a).
+    """
+    rng = np.random.default_rng(seed)
+
+    def logit(a, X):
+        return base - 1.2 * np.log1p(np.exp(2.0 * a)) / 2.0 - 0.8 * X[:, 0] + 0.5 * np.sin(2 * X[:, 1])
+    X = rng.normal(size=(n, 4))
+    A = 0.6 * X[:, 0] + 0.4 * np.tanh(2 * X[:, 1]) + (0.45 + 0.3 * _sigmoid(X[:, 3])) * rng.normal(size=n)
+    Y = (rng.random(n) < _sigmoid(logit(A, X))).astype(float)
+    Xr = np.random.default_rng(12345).normal(size=(20000, 4))           # population for the truth
+
+    def f(a):
+        a = np.atleast_1d(np.asarray(a, float))
+        return np.array([_sigmoid(logit(np.full(len(Xr), v), Xr)).mean() for v in a])
+    return X, A, Y, f

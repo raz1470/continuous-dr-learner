@@ -127,6 +127,31 @@ class GPS(BaseEstimator):
             f = norm.pdf(z)
         return np.maximum(f / s, 1e-12)
 
+    def pit(self, X, a):
+        """Probability integral transform: the model's CDF of the dose at each row's own dose.
+
+        Uniform on (0, 1) when the dose model is calibrated. Uses the same
+        residual distribution as :meth:`density` (KDE body, Gaussian tails).
+
+        Parameters
+        ----------
+        X : array-like
+            Confounders (numeric).
+        a : array-like
+            Dose for each row.
+
+        Returns
+        -------
+        ndarray
+            F(a_i | x_i) for each row.
+        """
+        z = (np.asarray(a, float) - self.mean_model_.predict(X)) / self._scale(X)
+        if self.residual == "kde":
+            F = np.cumsum(self.f_grid_)
+            F = F / F[-1]
+            return 0.9 * np.interp(z, self.z_grid_, F, left=0.0, right=1.0) + 0.1 * norm.cdf(z)
+        return norm.cdf(z)
+
 
 class DiscreteGPS(BaseEstimator):
     """Generalised propensity score for a dose with a few distinct values.
@@ -271,6 +296,11 @@ class Nuisances:
         Dose grid for the variance term.
     q : ndarray, optional
         Each row's outcome model on ``a_grid`` (see ``nuisance_var``).
+    a_hat : ndarray, optional
+        Out-of-fold predicted dose E[A | X] (location-scale dose models only).
+    pit : ndarray, optional
+        Out-of-fold CDF of each row's dose given X; uniform if the dose model
+        is calibrated (location-scale dose models only).
     """
     mu: np.ndarray          # mu_hat(X_i, A_i)
     pi: np.ndarray          # pi_hat(A_i | X_i)
@@ -278,6 +308,8 @@ class Nuisances:
     m: np.ndarray           # m_hat_g(A_i) = mean_x mu_hat(x, A_i) over x in group g_i
     a_grid: np.ndarray = None   # evaluation grid for the nuisance-variance term
     q: np.ndarray = None        # (n, J): (mu_hat(X_i, t) - m_hat_g(t)) * varpi_hat_g(t) on a_grid; optional
+    a_hat: np.ndarray = None    # out-of-fold E[A | X] from the dose model (GPS only)
+    pit: np.ndarray = None      # out-of-fold F(A_i | X_i) from the dose model (GPS only)
 
 
 def _feat(X, a):
@@ -406,11 +438,16 @@ def cross_fit_nuisances(X, A, Y, outcome_model, gps, groups=None, n_folds=5,
             gm = clone(gps).fit(X[tr], A[tr])
             out["pi"] = gm.density(X[te], A[te])
             out["w"] = _predict_chunked(gm.density, Xr, ar)
+            if hasattr(gm, "pit"):
+                out["pit"] = gm.pit(X[te], A[te])
+                out["a_hat"] = gm.mean_model_.predict(X[te])
         return out
 
     # folds run in threads: the heavy lifting (boosting, linear algebra) releases the GIL
     results = Parallel(n_jobs=n_jobs, prefer="threads")(delayed(fit_fold)(k) for k in range(n_folds))
     ratio_w = np.full(n, np.nan)
+    pit = np.full(n, np.nan) if any("pit" in r for r in results) else None
+    a_hat = np.full(n, np.nan) if pit is not None else None
     mu_grid = np.full((n, J), np.nan) if nuisance_var else None
     for r in results:
         if "mu_grid" in r:
@@ -422,6 +459,9 @@ def cross_fit_nuisances(X, A, Y, outcome_model, gps, groups=None, n_folds=5,
         if "pi" in r:
             pi[te] = r["pi"]
             np.add.at(w_tab, (gr, jr), r["w"])
+        if "pit" in r:
+            pit[te] = r["pit"]
+            a_hat[te] = r["a_hat"]
         if "ratio" in r:
             pi[te] = 1.0
             ratio_w[te] = r["ratio"]
@@ -444,7 +484,24 @@ def cross_fit_nuisances(X, A, Y, outcome_model, gps, groups=None, n_folds=5,
         wt = w_tab if not (gps is not None and (getattr(gps, "in_sample", False) or getattr(gps, "is_ratio", False))) \
             else np.ones((G, J)) / max(np.ptp(a_grid), 1e-12)          # no density: use a flat varpi
         q = (mu_grid - m_tab[g]) * wt[g]
-    return Nuisances(mu=mu, pi=pi, varpi=varpi, m=m, a_grid=a_grid, q=q)
+    return Nuisances(mu=mu, pi=pi, varpi=varpi, m=m, a_grid=a_grid, q=q, a_hat=a_hat, pit=pit)
+
+
+def capped_weights(nuis: Nuisances, max_weight_quantile=0.99):
+    """The weights ``varpi / pi`` capped at a quantile, as the pseudo-outcomes use them.
+
+    Returns
+    -------
+    w : ndarray
+        Capped weights.
+    capped : ndarray of bool
+        Rows whose weight was capped.
+    """
+    w = nuis.varpi / nuis.pi
+    if max_weight_quantile is None:
+        return w, np.zeros(len(w), bool)
+    cap = np.quantile(w, max_weight_quantile)
+    return np.minimum(w, cap), w > cap
 
 
 def pseudo_outcomes(nuis: Nuisances, Y, kind="dr", max_weight_quantile=0.99):
@@ -468,9 +525,7 @@ def pseudo_outcomes(nuis: Nuisances, Y, kind="dr", max_weight_quantile=0.99):
     ndarray
         One pseudo-outcome per row.
     """
-    w = nuis.varpi / nuis.pi
-    if max_weight_quantile is not None:
-        w = np.minimum(w, np.quantile(w, max_weight_quantile))
+    w, _ = capped_weights(nuis, max_weight_quantile)
     Y = np.asarray(Y, float)
     if kind == "dr":
         return (Y - nuis.mu) * w + nuis.m

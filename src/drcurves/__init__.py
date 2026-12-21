@@ -4,15 +4,20 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .models import default_model
-from .nuisance import GPS, DiscreteGPS, Nuisances, cross_fit_nuisances, pseudo_outcomes
+from .models import ProbabilityRegressor, default_classifier, default_model, outcome_model_for
+from .nuisance import GPS, DiscreteGPS, Nuisances, capped_weights, cross_fit_nuisances, pseudo_outcomes
 from .pooled import HierarchicalDoseResponse
 from .bootstrap import bootstrap_curves
 from .balance import BalancingWeights
 from .check import coverage_check
 from .did import placebo_check
+from .iv import iv_checks
+from .diagnose import (balance, confounder_map, nuisance_fit, overlap_by_dose, placebo_outcome, plot_balance,
+                       plot_confounder_map, report, stability_check)
+from .groups import compare_fits, group_curves, plot_group_curves
+from .sensitivity import benchmark, plot_sensitivity, robustness_value, sensitivity
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Supported public API. Everything else (drcurves.riesz, drcurves.simulate, prepare_X) is
 # experimental or internal and may change without notice before 1.0.
@@ -22,7 +27,10 @@ __all__ = [
     # models and weights
     "default_model", "GPS", "DiscreteGPS", "BalancingWeights",
     # checks
-    "coverage_check", "bootstrap_curves", "placebo_check",
+    "coverage_check", "bootstrap_curves", "placebo_check", "iv_checks", "balance", "overlap_by_dose",
+    "nuisance_fit", "confounder_map", "placebo_outcome", "stability_check", "report", "sensitivity",
+    "robustness_value", "benchmark", "ProbabilityRegressor", "default_classifier", "group_curves",
+    "plot_group_curves", "compare_fits", "plot_balance", "plot_confounder_map", "plot_sensitivity",
     # building blocks for custom pipelines
     "cross_fit_nuisances", "pseudo_outcomes", "Nuisances",
 ]
@@ -60,6 +68,22 @@ def prepare_X(X, groups=None, add_group_codes=True):
     return Xn
 
 
+def _feature_names(X, groups, add_group_codes):
+    """Column names of prepare_X's output, and the indices of coded (categorical) DataFrame columns."""
+    if isinstance(X, pd.DataFrame):
+        names = [str(c) for c in X.columns]
+        cat = [j for j, c in enumerate(X.columns)
+               if not pd.api.types.is_numeric_dtype(X[c]) or pd.api.types.is_bool_dtype(X[c])]
+    else:
+        k = 1 if np.ndim(X) == 1 else np.shape(X)[1]
+        names, cat = [f"x{j}" for j in range(k)], []
+    if groups is not None and add_group_codes:
+        g = groups.to_frame() if isinstance(groups, pd.Series) else pd.DataFrame(groups)
+        names = [f"_group:{c}" for c in g.columns] + names
+        cat = list(range(g.shape[1])) + [j + g.shape[1] for j in cat]
+    return names, cat
+
+
 def _check_dose(A, max_levels):
     A = np.asarray(A, float)
     if not np.all(np.isfinite(A)):
@@ -86,7 +110,8 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
                       n_folds=5, n_basis=10, cluster=None, fold_groups=None,
                       cov_type="bayes", max_weight_quantile=0.99, add_group_codes=True,
                       max_levels=30, y_pre=None, design=None, nuisance_var=True, n_jobs=None,
-                      random_state=0):
+                      random_state=0, z=None, first_stage=None, outside_support="warn", monotone=None,
+                      outcome="auto", estimator="dr"):
     """Fit doubly robust dose-response curves in one call.
 
     Cross-fits the outcome model and the dose model, builds the doubly robust
@@ -136,8 +161,9 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
     y_pre : array-like, optional
         The outcome before the dose, in the same units. With it, choose
         ``design``.
-    design : {"did", "lagged"}, optional
-        Only used with ``y_pre`` (default "did").
+    design : {"did", "lagged", "iv"}, optional
+        ``"did"`` or ``"lagged"`` with ``y_pre`` (default "did"); ``"iv"``
+        with ``z`` (the default when ``z`` is given).
 
         - ``"did"``: fit on the change ``Y - y_pre``. Removes stable unobserved
           traits, but comparing doses needs strong parallel trends: units on
@@ -148,6 +174,47 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
 
         The two bracket the truth when you don't know which applies; check
         ``"did"`` with :func:`placebo_check` on two pre-periods.
+
+        - ``"iv"``: control function (Imbens and Newey 2009) for a confounder
+          you could not measure. A cross-fitted first stage of A on (X, z)
+          gives each row a control variable V, its dose's rank among rows
+          with the same X and z, which is added to the confounders. Needs z
+          to move the dose (relevance; see ``diagnostics()["first_stage"]``),
+          to affect Y only through the dose (exclusion, not testable), and a
+          first stage in which the dose rises with a single unobservable.
+          The curve is identified only where z spreads the dose for rows
+          with the same X and V, so expect wider bands than without IV.
+    z : array-like, optional
+        Instrument(s): one column per instrument, one row per observation.
+        Implies ``design="iv"``. Not added to the confounders.
+    first_stage : GPS, optional
+        Location-scale model for the dose given (X, z), used with
+        ``design="iv"``. Default :class:`GPS`.
+    outside_support : {"warn", "mask", "ignore"}, default "warn"
+        What a group's curve does at doses that group never observed; see
+        :class:`HierarchicalDoseResponse`. Evaluate a group on
+        ``model.grid(path)``, its own dose range, rather than the global one.
+    monotone : {None, "increasing", "decreasing"}, optional
+        Make every curve and band monotone by rearrangement; see
+        :class:`HierarchicalDoseResponse` and ``model.shape_test``.
+    estimator : {"dr", "plugin"}, default "dr"
+        ``"dr"``: the doubly robust curve. ``"plugin"``: the S-learner (g-
+        computation): the outcome model's prediction at each dose, averaged
+        over each group's rows, with the same pooling, ranges, shapes and
+        designs but no correction for the outcome model's errors. Its error
+        is the outcome model's: regularisation shrinks a small dose effect
+        toward zero, and where the dose is confounded that bias stays in the
+        curve. It has no analytic bands (they would only measure how well a
+        spline fits an already smooth curve): curves come with NaN standard
+        errors; use ``bootstrap_curves(..., estimator="plugin")``.
+    outcome : {"auto", "continuous", "binary"}, default "auto"
+        A binary (0/1) outcome's curve is the probability P(Y(a) = 1). For
+        it, the default outcome model is a classifier
+        (:class:`ProbabilityRegressor`) and curves, draws and bands are kept
+        inside [0, 1]. "auto" treats Y as binary when it takes exactly the
+        values 0 and 1 (after any ``design="did"`` differencing, which makes
+        it continuous). Counts and scores (CSAT 1-5) are continuous: their
+        curve is the mean.
     nuisance_var : bool, default True
         Add the variance from estimating m(a), the outcome model averaged over
         X (Kennedy et al. 2017), to the "bayes" and "robust_bayes" bands. Costs
@@ -166,6 +233,7 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
     See Also
     --------
     placebo_check : Checks the parallel-trends assumption behind ``design="did"``.
+    iv_checks : Falsification checks for an instrument.
     coverage_check : Checks the bands on data shaped like yours.
 
     Examples
@@ -180,7 +248,15 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
     """
     Y = np.asarray(Y, float)
     A = np.asarray(A, float)
-    if design is not None and y_pre is None:
+    if z is not None:
+        design = design or "iv"
+        if design != "iv":
+            raise ValueError('z (an instrument) goes with design="iv".')
+        if y_pre is not None:
+            raise ValueError('design="iv" cannot be combined with y_pre yet.')
+    elif design == "iv":
+        raise ValueError('design="iv" needs z (the instrument).')
+    if design not in (None, "iv") and y_pre is None:
         raise ValueError("design needs y_pre (the outcome before the dose).")
     if y_pre is not None:
         y_pre = np.asarray(y_pre, float)
@@ -195,15 +271,40 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
             X = pd.concat([X.reset_index(drop=True), pd.Series(y_pre, name="_y_pre")], axis=1) \
                 if isinstance(X, pd.DataFrame) else np.column_stack([np.asarray(X, float), y_pre])
     _check_inputs(X, A, Y, groups)
+    if estimator not in ("dr", "plugin"):
+        raise ValueError('estimator must be "dr" or "plugin".')
+    if outcome not in ("auto", "continuous", "binary"):
+        raise ValueError('outcome must be "auto", "continuous" or "binary".')
+    is01 = bool(np.all(np.isin(Y, (0.0, 1.0)))) and len(np.unique(Y)) == 2
+    if outcome == "binary" and not is01:
+        raise ValueError('outcome="binary" needs Y to take the values 0 and 1.')
+    binary = is01 if outcome == "auto" else outcome == "binary"
     if groups is not None:
         groups = groups.to_frame() if isinstance(groups, pd.Series) else pd.DataFrame(groups)
         groups = groups.reset_index(drop=True)
     discrete = _check_dose(A, max_levels)
+    names, cat_x = _feature_names(X, groups, add_group_codes)
     Xn = prepare_X(X, groups, add_group_codes)
     cat = _code_columns(Xn, groups, add_group_codes)
+    strength = None
+    if design == "iv" and discrete:
+        raise ValueError(f'design="iv" needs a continuous dose; A has {len(np.unique(A))} distinct '
+                         "values. The control function ranks each dose within its (X, z) cell, which "
+                         "a dose with few levels cannot do.")
+    if design == "iv":
+        from .iv import control_function
+        V, strength = control_function(Xn, z, A, first_stage=first_stage, n_folds=n_folds,
+                                       fold_groups=fold_groups, categorical_features=cat,
+                                       n_jobs=n_jobs, random_state=random_state)
+        if strength["f_stat"] < 10:
+            warnings.warn(f"Weak instrument: z explains {strength['partial_r2']:.1%} of the dose "
+                          f"variance left by X (F ~ {strength['f_stat']:.1f}). The IV curve will be "
+                          "noisy and pulled toward the confounded one.", stacklevel=2)
+        Xn = np.column_stack([Xn, V])          # appended last, so the code columns keep their indices
+        names = names + ["_iv_control"]
     if outcome_model is None:
         # the outcome model sees [X, A]; A is appended last, so the code columns keep their indices
-        outcome_model = default_model(cat, n_jobs=n_jobs, random_state=random_state)
+        outcome_model = outcome_model_for(binary, cat, n_jobs=n_jobs, random_state=random_state)
     if gps is None:
         gps = (DiscreteGPS(random_state=random_state) if discrete
                else GPS(categorical_features=cat, n_jobs=n_jobs, random_state=random_state))
@@ -215,14 +316,26 @@ def fit_dose_response(X, A, Y, outcome_model=None, gps=None, groups=None, poolin
     nuis = cross_fit_nuisances(Xn, A, Y, outcome_model, gps, groups=leaf, n_folds=n_folds,
                                max_levels=max_levels, fold_groups=fold_groups,
                                n_jobs=n_jobs, nuisance_var=nuisance_var, random_state=random_state)
-    xi = pseudo_outcomes(nuis, Y, kind="dr", max_weight_quantile=max_weight_quantile)
-    model = HierarchicalDoseResponse(n_basis=n_basis, pooling=pooling, cov_type=cov_type).fit(
-        A, xi, groups, cluster=cluster, nuisance_term=(nuis.a_grid, nuis.q))
+    xi = pseudo_outcomes(nuis, Y, kind="dr" if estimator == "dr" else "plugin",
+                         max_weight_quantile=max_weight_quantile)
+    model = HierarchicalDoseResponse(n_basis=n_basis, pooling=pooling, cov_type=cov_type,
+                                     outside_support=outside_support, monotone=monotone,
+                                     bounds=(0.0, 1.0) if binary else None).fit(
+        A, xi, groups, cluster=cluster,
+        nuisance_term=(nuis.a_grid, nuis.q) if estimator == "dr" else None)
+    model.estimator_ = estimator
     model.nuisances_ = nuis
     model.pseudo_outcomes_ = xi
+    # what the diagnostics need (see HierarchicalDoseResponse.report and friends)
     model._diag_data = (A, leaf, max_weight_quantile)
-    model.diagnostics = lambda: _diagnostics(model)
+    model._X_diag, model._Y = Xn, Y
+    model._feature_names = names
+    model._cat_cols = sorted(set(cat or []) | set(cat_x))    # categorical for balance
+    model._model_cat = cat                                    # categorical for the nuisance models
+    model._fit_opts = {"n_jobs": n_jobs, "random_state": random_state}
     model.design_ = design or "levels"
+    model.outcome_ = "binary" if binary else "continuous"
+    model.first_stage_ = strength
     ess = model.diagnostics()["weights"]["ess_share"]
     if np.isfinite(ess) and ess < 0.1:
         warnings.warn(f"Poor overlap: the weights' effective sample size is {ess:.0%} of n, so a few "
@@ -268,12 +381,12 @@ def _diagnostics(model):
     A, leaf, q = model._diag_data
     nuis = model.nuisances_
     w = nuis.varpi / nuis.pi
-    cap = np.quantile(w, q) if q is not None else np.inf
-    wc = np.minimum(w, cap)                       # the weights actually used
+    wc, capped = capped_weights(nuis, q)          # the weights actually used
+    cap = float(wc.max()) if q is not None else np.inf
     out = {
         "weights": {"median": float(np.median(w)), "p99": float(np.quantile(w, 0.99)),
                     "max_raw": float(w.max()), "cap": float(cap),
-                    "share_capped": float(np.mean(w > cap)),
+                    "share_capped": float(np.mean(capped)),
                     # effective sample size of the capped weights, as a share of n
                     "ess_share": float(wc.sum() ** 2 / (wc ** 2).sum() / len(wc))},
         "dose_range_fitted": (float(model.lo_), float(model.hi_)),
@@ -282,6 +395,8 @@ def _diagnostics(model):
                       "grid_edges": (float(model.lam_grid.min()), float(model.lam_grid.max()))},
         "edf": float(model.edf_),
     }
+    if getattr(model, "first_stage_", None) is not None:
+        out["first_stage"] = dict(model.first_stage_)
     if leaf is not None:
         df = pd.DataFrame({"g": leaf, "A": A})
         stats = df.groupby("g").A.agg(n="size", iqr=lambda v: np.subtract(*np.quantile(v, [.75, .25])))

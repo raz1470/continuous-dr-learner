@@ -132,7 +132,9 @@ def coverage_check(X, A, Y, groups=None, outcome_model=None, weights=None, n_rep
     rows = []
     for rep in range(n_reps):
         t0 = time.time()
-        idx = rng.integers(0, len(A), len(A))
+        # fixed design (each row once, new outcome noise): copies of a row would land on both sides of
+        # the nuisance models' internal splits and blow up the weights (see bootstrap_curves)
+        idx = rng.permutation(len(A))
         Xb, Ab = Xn[idx], A[idx]
         Yb = h[idx] + f(Ab) + rng.choice(resid, len(A), replace=True)
         gb = None if groups is None else groups.iloc[idx].reset_index(drop=True)
@@ -143,7 +145,7 @@ def coverage_check(X, A, Y, groups=None, outcome_model=None, weights=None, n_rep
             nw = cross_fit_nuisances(Xb, Ab, Yb, None, mk(rep), groups=lb, n_folds=n_folds,
                                      random_state=rep)
             xi = pseudo_outcomes(Nuisances(mu=nu.mu, m=nu.m, pi=nw.pi, varpi=nw.varpi), Yb, "dr")
-            model = HierarchicalDoseResponse().fit(Ab, xi, gb)
+            model = HierarchicalDoseResponse(outside_support="ignore").fit(Ab, xi, gb)
             paths = [None] if gb is None else [tuple(r) for r in gb.drop_duplicates().itertuples(index=False)]
             for path in paths:
                 est, se = model.curve(grid, path, centre=True)

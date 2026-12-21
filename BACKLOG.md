@@ -27,6 +27,44 @@
 - [x] Rerun `sim4_uncertainty` and `sim6_intervals` with the stacked default (docs/research.md).
 - [ ] Bands under-cover a little (75-93%) from capping bias; an adaptive cap or a bias correction could close it.
 
+## IV (control function)
+- [x] `design="iv"`, `iv_checks`, `bootstrap_curves(z=)`, `sim_iv`.
+- [x] Bootstrap duplicates leaked through the models' internal CV (weights to 4e11,
+      results/duplicate_leak.json); now half-samples.
+      Coverage, 8 datasets, n=2,000 (results/sim_bootstrap_half.json): IV medium 100/100/100% of
+      grid points (analytic 44/12/76%), IV strong 92/100/100% (68/40/92%), plain 80/88% (72/76%).
+- [ ] The half-sampling coverage check is small (8 datasets, 30 replicates: the 2.5/97.5%
+      quantiles are near the extremes). Rerun with 200 replicates and 20+ datasets.
+- [ ] Half-sampling is conservative with a medium instrument (bands 2-9x the analytic width):
+      halving n weakens the first stage more than the scaling assumes. Try m-out-of-n with m > n/2
+      and a rate correction.
+- [ ] Plain-design coverage is still below 95% under the bootstrap (bias, not variance).
+- [ ] Analytic bands under IV: add the first-stage term to the variance.
+- [ ] Combine with `y_pre` (IV on the change).
+- [ ] Discrete instruments with few levels: the location-scale first stage still works, but check.
+
+## Shape constraints
+- [x] Monotone by rearrangement; shape_test (is a monotone curve inside the simultaneous band?).
+- [ ] Constrained fit (monotone, concave, unimodal): penalised least squares with D beta >= 0 on
+      each group's total curve (a QP, e.g. OSQP as an optional dependency); bands from draws
+      projected onto the constraint (isotonic regression). Smoother than rearrangement.
+
+## Diagnostics and sensitivity
+- [ ] Balance on hierarchical data is computed within groups; with many tiny groups (most of
+      sim_hierarchical's) the within-group correlation is noisy. Consider pooling small groups.
+- [ ] IV: report how far z spreads the dose within (X, V) cells, a better weak-instrument
+      measure than the nonparametric F.
+- [x] report(), balance, overlap by dose, nuisance fit and PIT, confounder map, placebo outcome,
+      seed stability; per-group support safeguard; OVB sensitivity bounds with benchmark and RV.
+- [ ] Sensitivity: C_D uses the partially linear link between the dose's partial R2 and the Riesz
+      representer's; check how loose it is for a nonlinear dose model (sim with known U), and
+      offer a direct C_D parameter.
+- [ ] Sensitivity bounds are pointwise; add a simultaneous version.
+- [ ] Balance: the threshold of 0.1 comes from weighting-only estimators; calibrate what level of
+      residual imbalance matters for the doubly robust curve.
+- [ ] Support per group uses its 1st-99th dose percentiles; consider weight-based support (where
+      the group's own weights keep a reasonable effective sample size).
+
 ## Packaging
 - [x] CI (GitHub Actions, `ci.yml`): lint, tests on Python 3.10 with the oldest supported deps and
       3.13 with the latest, and a clean-install run of the README quick start.

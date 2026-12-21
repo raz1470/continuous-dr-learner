@@ -1,0 +1,90 @@
+[
+ {
+  "kind": "iv",
+  "strength": 0.2,
+  "seed": 0,
+  "rmse": 0.07771996461959041,
+  "boot_rmse": 0.07771996461959041,
+  "analytic_cover": 0.44,
+  "analytic_hw": 0.0705002058958388,
+  "boot_cover": 1.0,
+  "boot_hw": 0.17785649322054164
+ },
+ {
+  "kind": "iv",
+  "strength": 0.2,
+  "seed": 1,
+  "rmse": 0.13399128987201037,
+  "boot_rmse": 0.12357357179719407,
+  "analytic_cover": 0.12,
+  "analytic_hw": 0.03795104992858495,
+  "boot_cover": 1.0,
+  "boot_hw": 0.15062978542399424
+ },
+ {
+  "kind": "iv",
+  "strength": 0.2,
+  "seed": 2,
+  "rmse": 0.042109274621653356,
+  "boot_rmse": 0.023310461419251523,
+  "analytic_cover": 0.76,
+  "analytic_hw": 0.04712380239592983,
+  "boot_cover": 1.0,
+  "boot_hw": 0.41543295502081146
+ },
+ {
+  "kind": "iv",
+  "strength": 0.6,
+  "seed": 0,
+  "rmse": 0.06359000570197967,
+  "boot_rmse": 0.06359000570197967,
+  "analytic_cover": 0.68,
+  "analytic_hw": 0.07063929134396507,
+  "boot_cover": 0.92,
+  "boot_hw": 0.10992290977443632
+ },
+ {
+  "kind": "iv",
+  "strength": 0.6,
+  "seed": 1,
+  "rmse": 0.06624610430966922,
+  "boot_rmse": 0.06236394464296172,
+  "analytic_cover": 0.4,
+  "analytic_hw": 0.058940696712988405,
+  "boot_cover": 1.0,
+  "boot_hw": 0.10182826510458398
+ },
+ {
+  "kind": "iv",
+  "strength": 0.6,
+  "seed": 2,
+  "rmse": 0.03371184062351131,
+  "boot_rmse": 0.02176030617003817,
+  "analytic_cover": 0.92,
+  "analytic_hw": 0.056909189121958415,
+  "boot_cover": 1.0,
+  "boot_hw": 0.10636093413316038
+ },
+ {
+  "kind": "plain",
+  "strength": null,
+  "seed": 0,
+  "rmse": 0.06852965335642583,
+  "boot_rmse": 0.06852965335642583,
+  "analytic_cover": 0.72,
+  "analytic_hw": 0.08155531909856012,
+  "boot_cover": 0.8,
+  "boot_hw": 0.08803365670289062
+ },
+ {
+  "kind": "plain",
+  "strength": null,
+  "seed": 1,
+  "rmse": 0.07817887105255898,
+  "boot_rmse": 0.07264703997561124,
+  "analytic_cover": 0.76,
+  "analytic_hw": 0.10964752047643289,
+  "boot_cover": 0.88,
+  "boot_hw": 0.12199016694184292
+ }
+]

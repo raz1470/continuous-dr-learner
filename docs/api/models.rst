@@ -5,8 +5,13 @@ Models and weights
 
 .. autofunction:: default_model
 
+.. autofunction:: default_classifier
+
+.. autoclass:: ProbabilityRegressor
+   :members: fit, predict
+
 .. autoclass:: GPS
-   :members: fit, density
+   :members: fit, density, pit
 
 .. autoclass:: DiscreteGPS
    :members: fit, density

@@ -1,3 +1,4 @@
+import warnings
 import pytest
 import numpy as np
 import pandas as pd
@@ -5,7 +6,7 @@ from sklearn.linear_model import LinearRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import PolynomialFeatures
 
-from drcurves import GPS, HierarchicalDoseResponse, fit_dose_response
+from drcurves import GPS, HierarchicalDoseResponse, fit_dose_response, prepare_X
 
 
 def _data(n=3000, seed=0):
@@ -330,3 +331,328 @@ def test_nuisance_variance_term_and_past_outcome_sim():
     assert np.all(s_with >= s_without - 1e-12)
     Xp, Ap, Yp, _ = sim_did(n=300, seed=1, mechanism="past_outcome")
     assert set(Yp) == {-1, 0, 1} and len(Ap) == 300
+
+
+def test_iv_design_removes_unmeasured_confounding():
+    from drcurves import iv_checks
+    from drcurves.simulate import sim_iv
+    X, Z, A, Y, f = sim_iv(n=2000, seed=2)
+    g = np.linspace(*np.quantile(A, [0.05, 0.95]), 30)
+    t = f(g) - f(g).mean()
+    rmse = lambda m: np.sqrt(np.mean((m.curve(g, centre=True)[0] - t) ** 2))   # noqa: E731
+    naive = fit_dose_response(X, A, Y)
+    iv = fit_dose_response(X, A, Y, z=Z)
+    assert iv.design_ == "iv" and rmse(iv) < 0.15 < 0.4 < rmse(naive)
+    fs = iv.diagnostics()["first_stage"]
+    assert fs["partial_r2"] > 0.3 and fs["f_stat"] > 100
+    rng = np.random.default_rng(0)
+    c = iv_checks(X, Z, A, Y=Y, placebos={"null": rng.normal(size=2000), "leaky": 0.3 * Z + rng.normal(size=2000)},
+                  subset=X[:, 3] > 0)
+    assert c["first_stage"]["p_value"] < 1e-6
+    assert c["placebos"]["null"]["p_value"] > 0.01 and c["placebos"]["leaky"]["p_value"] < 1e-6
+    assert c["subset_first_stage"]["p_value"] < 1e-6             # z still moves the dose there
+    with pytest.raises(ValueError, match="placebo"):
+        iv_checks(X, Z, A, placebos={"short": np.zeros(10)})
+    with pytest.raises(ValueError, match="sensitivity bounds are not defined"):
+        iv.sensitivity()
+
+
+def test_iv_input_checks_and_weak_warning():
+    from drcurves.simulate import sim_iv
+    X, Z, A, Y, _ = sim_iv(n=600, seed=4, strength=0.0)
+    with pytest.raises(ValueError, match="needs z"):
+        fit_dose_response(X, A, Y, design="iv")
+    with pytest.raises(ValueError, match='design="iv"'):
+        fit_dose_response(X, A, Y, z=Z, design="did")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        fit_dose_response(X, A, Y, z=Z, y_pre=Y)
+    with pytest.raises(ValueError, match="constant"):
+        fit_dose_response(X, A, Y, z=np.ones(600))
+    with pytest.warns(UserWarning, match="Weak instrument"):
+        fit_dose_response(X, A, Y, z=Z)
+    with pytest.raises(ValueError, match="continuous dose"):
+        fit_dose_response(X, np.round(A), Y, z=Z)
+    with pytest.raises(TypeError, match="GPS"):
+        fit_dose_response(X, A, Y, z=Z, first_stage=object())
+
+
+
+def test_half_sampling_bootstrap_and_iv():
+    from drcurves import bootstrap_curves
+    from drcurves.bootstrap import _resample
+    from drcurves.simulate import sim_iv
+    idx = _resample(1000, None, True, np.random.default_rng(0), half=True)
+    assert len(idx) == 500 and len(np.unique(idx)) == 500
+    X, Z, A, Y, _ = sim_iv(n=500, seed=5)
+    g = np.linspace(-1, 1, 5)
+    b = bootstrap_curves(X, A, Y, None, None, g, z=Z, n_boot=2, centre=True)[None]
+    assert b["draws"].shape == (2, 5) and np.all(b["lo"] <= b["hi"])
+    with pytest.raises(ValueError, match="refit_nuisances"):
+        bootstrap_curves(X, A, Y, None, None, g, z=Z, n_boot=1, refit_nuisances=False)
+    with pytest.raises(ValueError, match="scheme"):
+        bootstrap_curves(X, A, Y, None, None, g, n_boot=1, scheme="jackknife")
+
+
+def test_group_support_safeguard():
+    from drcurves.simulate import sim_hierarchical
+    df, _, _ = sim_hierarchical(n_regions=3, stores_per_region=6, seed=1)
+    m = fit_dose_response(df[["x0", "x1", "x2"]], df.A, df.Y, groups=df[["region", "store"]])
+    sup = m.supports()
+    p = tuple(sup.sort_values("share_of_range").path.iloc[0])
+    lo, hi = m.support(p)
+    glo, ghi = m.support()
+    assert glo < lo < hi < ghi
+    g = np.linspace(glo, ghi, 30)
+    with pytest.warns(UserWarning, match="outside the doses"):
+        m.curve(g, p)
+    assert np.all((m.grid(p) >= lo) & (m.grid(p) <= hi))
+    m.outside_support = "mask"
+    est, se = m.curve(g, p, centre=True)
+    inside = (g >= lo) & (g <= hi)
+    assert np.isnan(est[~inside]).all() and np.isfinite(est[inside]).all()
+    assert np.isnan(m.contrast(glo, ghi, p)[0])
+    opt = m.optimal_dose(g, p)
+    assert lo <= opt["dose"] <= hi and lo <= opt["support"][0]
+    assert m.support((p[0], "brand-new-store")) == m.support((p[0],))       # unseen: parent's range
+    _, blo, bhi, _ = m.band(g, p, centre=True)
+    assert np.isnan(blo[~inside]).all() and np.isfinite(bhi[inside]).all()
+    assert np.isnan(m.draws(g, p, n_draws=5)[:, ~inside]).all()
+    m.outside_support = "ignore"
+    assert np.isfinite(m.curve(g, p)[0]).all()
+    opt = m.optimal_dose(g, p, within_support=True)                          # restricts under "ignore" too
+    assert lo <= opt["support"][0] and opt["support"][1] <= hi
+    assert m.optimal_dose(g, p, within_support=False)["support"] == (g.min(), g.max())
+    import matplotlib
+    matplotlib.use("Agg")
+    m.outside_support = "warn"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                                       # plot marks, never warns
+        m.plot(g, paths=[p, None])
+    assert m.outside_support == "warn"
+
+
+def test_diagnostics_and_report():
+    from drcurves.simulate import sim_nonlinear
+    X, A, Y, _ = sim_nonlinear(n=1500, curve="inverted_u_centred", seed=2)
+    m = fit_dose_response(X, A, Y)
+    bal = m.balance()
+    x0 = bal[bal.feature == "x0"].iloc[0]
+    assert abs(x0.before) > 0.5 and abs(x0.after) < abs(x0.before)
+    ob = m.overlap_by_dose(n_bins=5)
+    assert len(ob) == 5 and ob.ess_share.between(0, 1).all()
+    fit = m.nuisance_fit()
+    assert fit["outcome_r2"] > 0.5 and fit["pit_ks"] < 0.06
+    rep = m.report(verbose=False)
+    assert {"Balance after weighting", "Dose model calibration"} <= set(rep.check)
+    cm = m.confounder_map()
+    assert cm[cm.feature == "x0"].role.iloc[0] == "confounder"
+    import matplotlib
+    matplotlib.use("Agg")
+    from drcurves import plot_balance, plot_confounder_map
+    plot_balance(bal)
+    plot_confounder_map(cm)
+
+
+def test_balance_ignores_noise_categories_and_benchmark_handles_them():
+    from drcurves.simulate import sim_nonlinear
+    X, A, Y, _ = sim_nonlinear(n=1200, curve="inverted_u_centred", seed=3)
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame(X, columns=[f"x{j}" for j in range(5)])
+    df["shop"] = rng.integers(0, 300, 1200).astype(str)                      # noise, 300 levels
+    m = fit_dose_response(df, A, Y)
+    shop = m.balance().set_index("feature").loc["shop"]
+    assert shop.kind == "categorical" and shop.before < 0.15 and shop.after < 0.15
+    b = m.benchmark(["shop"])
+    assert b.r2_y.iloc[0] < 0.05
+
+
+def test_sensitivity_covers_hidden_confounding():
+    from drcurves.simulate import _sigmoid, sim_iv
+    X, Z, A, Y, f = sim_iv(n=2000, seed=1)
+    s = 0.45 + 0.2 * _sigmoid(X[:, 3])
+    r2_a = np.mean(0.64 * s ** 2) / np.mean(0.36 + s ** 2)              # oracle strengths of U
+    vu = 1 - 0.64 * s ** 2 / (0.36 + s ** 2)
+    r2_y = np.mean(vu) / (np.mean(vu) + 0.49)
+    m = fit_dose_response(X, A, Y)                                       # ignores U: biased
+    g = m.grid()
+    t = f(g) - f(g).mean()
+    none = m.sensitivity(a_grid=g, r2_y=0.0, r2_a=0.0)
+    assert np.allclose(none["bias_bound"], 0)
+    r = m.sensitivity(a_grid=g, r2_y=r2_y, r2_a=r2_a)
+    assert np.mean((r["lo"] <= t) & (t <= r["hi"])) == 1.0
+    rv = m.robustness_value(g[5], g[-5])
+    assert 0 < rv["rv"] < 0.5
+    with pytest.raises(ValueError, match="rho"):
+        m.robustness_value(g[5], g[-5], rho=0)
+    with pytest.raises(ValueError, match="level"):
+        m.sensitivity(level=95)
+    assert m.robustness_value(g[5], g[-5], level=0.95)["rv"] < rv["rv"]
+    b = m.benchmark(["x0"], k=2)
+    assert b.r2_y.iloc[0] > 0.1 and b.r2_a.iloc[0] > 0.1
+
+
+def test_placebo_outcome_and_stability():
+    from drcurves import placebo_outcome, stability_check
+    from drcurves.simulate import sim_nonlinear
+    X, A, Y, _ = sim_nonlinear(n=800, curve="inverted_u_centred", seed=4)
+    main = fit_dose_response(X, A, Y)
+    rng = np.random.default_rng(0)
+    pl = placebo_outcome(X, A, X[:, 0] + rng.normal(size=800), main=main)   # depends on X only
+    assert pl["relative"] < 0.5
+    st = stability_check(X, A, Y, n_seeds=2)
+    assert st["curves"].shape[0] == 2 and np.isfinite(st["ratio"])
+    with pytest.raises(ValueError, match="n_seeds"):
+        stability_check(X, A, Y, n_seeds=1)
+
+
+def test_iv_zero_first_stage_check_catches_a_direct_path():
+    from drcurves import iv_checks
+    rng = np.random.default_rng(0)
+    n = 1200
+    X = rng.normal(size=(n, 2))
+    Z = rng.normal(size=n)
+    unaffected = rng.random(n) < 0.5                       # z does not move these rows' dose
+    A = X[:, 0] + np.where(unaffected, 0.0, 0.8) * Z + rng.normal(size=n)
+    for direct, rejects in [(0.0, False), (0.6, True)]:
+        Y = A + X[:, 1] + direct * Z + rng.normal(size=n)
+        c = iv_checks(X, Z, A, Y=Y, subset=unaffected)
+        assert c["subset_first_stage"]["p_value"] > 0.01
+        assert (c["subset_reduced_form"]["p_value"] < 1e-4) == rejects
+
+
+def test_monotone_rearrangement_and_shape_test():
+    from drcurves.pooled import _rearrange
+    from drcurves.simulate import sim_iv, sim_nonlinear
+    v = np.array([3.0, 1.0, np.nan, 2.0])
+    assert np.array_equal(_rearrange(v, "increasing"), [1.0, 2.0, np.nan, 3.0], equal_nan=True)
+
+    def f(a):
+        return -0.9 * np.log1p(np.exp(2.5 * a)) / 2.5
+    X, Z, A, Y, _ = sim_iv(n=1500, seed=3, curve=f)
+    m = fit_dose_response(X, A, Y, z=Z, monotone="decreasing")
+    g = m.grid()
+    t = f(g) - f(g).mean()
+    est, _ = m.curve(g, centre=True)
+    raw, _ = m.curve(g, centre=True, monotone=False)
+    assert np.all(np.diff(est) <= 0)
+    assert np.sqrt(np.mean((est - t) ** 2)) <= np.sqrt(np.mean((raw - t) ** 2)) + 1e-12   # never worse
+    e, lo, hi, _ = m.band(g, centre=True)
+    assert np.all(np.diff(lo) <= 0) and np.all(np.diff(hi) <= 0) and np.all(lo <= hi)
+    assert np.all(np.diff(m.draws(g, n_draws=20), axis=1) <= 0)
+    assert m.shape_test("decreasing")["consistent"] and not m.shape_test("increasing")["consistent"]
+    with pytest.raises(ValueError, match="increasing order"):
+        m.curve(g[::-1])
+    X, A, Y, _ = sim_nonlinear(n=1500, curve="inverted_u_centred", seed=1)
+    u = fit_dose_response(X, A, Y)
+    assert not u.shape_test("increasing")["consistent"] and not u.shape_test("decreasing")["consistent"]
+
+
+def test_binary_outcome():
+    from drcurves import ProbabilityRegressor
+    from drcurves.simulate import sim_binary
+    X, A, Y, f = sim_binary(n=1500, seed=1, base=-1.5)
+    m = fit_dose_response(X, A, Y, monotone="decreasing")
+    assert m.outcome_ == "binary" and m.bounds == (0.0, 1.0)
+    g = m.grid()
+    est, lo, hi, _ = m.band(g)
+    assert np.all((lo >= 0) & (hi <= 1)) and np.all(np.diff(est) <= 0)
+    assert np.sqrt(np.mean((est - f(g)) ** 2)) < 0.06
+    assert np.all((m.draws(g, n_draws=50) >= 0) & (m.draws(g, n_draws=50) <= 1))
+    c, _ = m.curve(g, centre=True)                        # shapes are not clipped
+    assert c.min() < 0
+    assert fit_dose_response(X, A, Y, outcome="continuous").outcome_ == "continuous"
+    with pytest.raises(ValueError, match="0 and 1"):
+        fit_dose_response(X, A, Y + 1, outcome="binary")
+    one = ProbabilityRegressor().fit(X[:20], np.ones(20))   # a fold with a single class
+    assert np.all(one.predict(X[:5]) == 1.0)
+
+
+def test_group_curves_tables():
+    from drcurves import plot_group_curves
+    from drcurves.simulate import sim_binary
+    rng = np.random.default_rng(0)
+    X, A, Y, _ = sim_binary(n=3000, seed=4)
+    intent = pd.DataFrame({"intent": [f"i{k}" for k in rng.integers(0, 8, 3000)]})
+    m = fit_dose_response(X, A, Y, groups=intent, monotone="decreasing")
+    curves, groups = m.group_curves(n_points=20)
+    assert len(groups) == 8 and len(curves) == 8 * 20 and set(groups.columns) >= {"intent", "n", "change_at_end"}
+    for _, d in curves.groupby("intent"):
+        assert np.isclose(d.step.sum(), d.change.iloc[-1])                  # steps add up to the change
+        assert d.change.iloc[0] == 0 and d.change_lo.iloc[0] == 0
+        assert np.all(d.change_lo <= d.change + 1e-12) and np.all(d.change <= d.change_hi + 1e-12)
+        assert np.all((d.curve_lo >= 0) & (d.curve_hi <= 1))
+        lo, hi = m.support(("i0",)) if d.intent.iloc[0] == "i0" else (d.dose.min(), d.dose.max())
+        assert np.isclose(d.dose.min(), lo) and np.isclose(d.dose.max(), hi)
+    pt, _ = m.group_curves(n_points=20, band="pointwise")
+    assert (pt.change_hi - pt.change_lo).mean() < (curves.change_hi - curves.change_lo).mean()
+    fixed, g2 = m.group_curves(n_points=20, reference=0.0)
+    assert np.allclose(g2.reference_dose, 0.0, atol=1e-9) or (g2.reference_dose != 0).sum() < 8
+    import matplotlib
+    matplotlib.use("Agg")
+    plot_group_curves(curves, y="change_pct", threshold=-10)
+
+
+def test_discrete_dose_grid_uses_observed_levels():
+    rng = np.random.default_rng(2)
+    n = 1500
+    X = rng.normal(size=(n, 2))
+    A = rng.choice([4.99, 5.99, 6.99, 7.99], n)
+    Y = 10 - (A - 4.99) + X[:, 0] + rng.normal(size=n)
+    G = pd.DataFrame({"product": rng.choice(["a", "b"], n)})
+    m = fit_dose_response(X, A, Y, groups=G, monotone="decreasing")
+    assert np.allclose(m.grid(), [4.99, 5.99, 6.99, 7.99])
+    curves, groups = m.group_curves(reference=6.2)
+    assert set(np.round(curves.dose, 2)) == {4.99, 5.99, 6.99, 7.99}
+    assert np.allclose(groups.reference_dose, 5.99)
+
+
+def test_plugin_estimator_and_compare_fits():
+    from drcurves import bootstrap_curves, compare_fits, plot_group_curves
+    from drcurves.simulate import sim_did
+    X, A, Ys, f = sim_did(n=1200, seed=1)
+    G = pd.DataFrame({"intent": np.random.default_rng(0).choice(["a", "b", "c"], 1200)})
+    m = fit_dose_response(X, A, Ys[1], estimator="plugin")
+    g = m.grid(n=20)
+    e, se = m.curve(g, centre=True)
+    assert m.estimator_ == "plugin" and np.isfinite(e).all() and np.isnan(se).all()
+    assert np.isnan(m.band(g)[1]).all()
+    for call in (lambda: m.optimal_dose(g), lambda: m.shape_test("increasing"), lambda: m.sensitivity()):
+        with pytest.raises(ValueError, match="plugin"):
+            call()
+    b = bootstrap_curves(prepare_X(X), A, Ys[1], None, None, g, n_boot=2, estimator="plugin")[None]
+    assert np.isfinite(b["lo"]).all()
+    specs = {"S-learner": {"estimator": "plugin"}, "DR": {}, "DR DiD": {"y_pre": Ys[0]},
+             "DR lagged": {"y_pre": Ys[0], "design": "lagged"}}
+    curves, groups, fits = compare_fits(X, A, Ys[1], specs, groups=G, n_points=15)
+    assert set(curves.spec) == set(specs) and len(groups) == 4 * 3 and set(fits) == set(specs)
+    assert curves[curves.spec == "S-learner"].change_lo.iloc[1:].isna().all()
+    assert curves[curves.spec == "DR"].change_lo.notna().all()
+    import matplotlib
+    matplotlib.use("Agg")
+    plot_group_curves(curves, hue="spec")
+
+
+def test_group_curves_at_tiers_with_per_group_reference():
+    rng = np.random.default_rng(3)
+    tiers = np.array([1, 2, 4, 8, 16, 24, 48.0])
+    rows = []
+    for k, tier in enumerate([2.0, 8.0, 24.0]):               # each intent waits around its own SLA
+        n = 700
+        x = rng.normal(size=(n, 2))
+        w = tier * np.exp(0.6 * rng.normal(size=n) + 0.2 * x[:, 0])
+        y = 4 - 0.4 * np.log(w) + 0.3 * x[:, 0] + rng.normal(size=n)
+        rows.append(pd.DataFrame({"intent": f"i{k}", "x0": x[:, 0], "x1": x[:, 1], "logw": np.log(w), "y": y}))
+    df = pd.concat(rows, ignore_index=True)
+    m = fit_dose_response(df[["x0", "x1"]], df.logw, df.y, groups=df[["intent"]], monotone="decreasing")
+    current = {"i0": np.log(2.0), "i1": np.log(8.0), "i2": np.log(24.0)}
+    curves, groups = m.group_curves(doses=np.log(tiers), reference=current)
+    for _, d in curves.groupby("intent"):
+        lo, hi = m.support((d.intent.iloc[0],))
+        assert np.all((d.dose >= lo - 1e-9) & (d.dose <= hi + 1e-9)) and set(np.round(np.exp(d.dose), 6)) <= set(tiers)
+    ref = dict(zip(groups.intent, groups.reference_dose))
+    assert np.isclose(ref["i1"], np.log(8.0)) and np.isclose(ref["i2"], np.log(24.0))
+    with pytest.warns(UserWarning, match="left out"):
+        c, _ = m.group_curves(doses=np.log([1.0, 2.0, 48.0]))         # only i0 saw two of these
+    assert set(c.intent) == {"i0"}
+    with pytest.raises(ValueError, match="no group"):
+        m.group_curves(doses=np.log([100.0, 200.0]))
